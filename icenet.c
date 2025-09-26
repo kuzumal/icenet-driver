@@ -26,22 +26,24 @@
 #define CONFIG_ICENET_RING_SIZE 64
 #define CONFIG_ICENET_CHECKSUM
 #define CONFIG_ICENET_TX_THRESHOLD 16
+#define CONFIG_ICENET_NMAXCORE 16
 
 #define ICENET_NAME "icenet"
-#define ICENET_SEND_REQ 0
-#define ICENET_RECV_REQ 8
-#define ICENET_SEND_COMP 16
-#define ICENET_RECV_COMP 18
-#define ICENET_COUNTS 20
-#define ICENET_MACADDR 24
-#define ICENET_INTMASK 32
-#define ICENET_TXCSUM_REQ 40
-#define ICENET_RXCSUM_RES 48
-#define ICENET_CSUM_ENABLE 49
+#define ICENET_SEND_REQ 		 		0x00
+#define ICENET_RECV_REQ_BASE 		0x1c
+#define ICENET_SEND_COMP 				0x08
+#define ICENET_RECV_COMP_BASE 	0x9c
+#define ICENET_SEND_COUNTS		  0x09
+#define ICENET_RECV_COUNTS_BASE 0xbc
+#define ICENET_MACADDR					0x0b
+#define ICENET_INTMASK 					0xdc
+#define ICENET_TXCSUM_REQ 			0x13
+#define ICENET_RXCSUM_RES_BASE	0xdf
+#define ICENET_CSUM_ENABLE 			0x1b
 
-#define ICENET_INTMASK_TX 1
-#define ICENET_INTMASK_RX 2
-#define ICENET_INTMASK_BOTH 3
+#define ICENET_INTMASK_TX       1
+#define ICENET_INTMASK_RX(core) (2 << core)
+#define ICENET_INTMASK_BOTH     3
 
 #define ETH_HEADER_BYTES 14
 #define ALIGN_BYTES 8
@@ -51,6 +53,11 @@
 #define DMA_PTR_ALIGN(p) ((typeof(p)) (__ALIGN_KERNEL((uintptr_t) (p), ALIGN_BYTES)))
 #define DMA_LEN_ALIGN(n) (((((n) - 1) >> ALIGN_SHIFT) + 1) << ALIGN_SHIFT)
 #define MACADDR_BYTES 6
+
+#define RECV_REQ_OFFSET  				8
+#define RECV_COMP_OFFSET 				2
+#define RECV_COUNT_OFFSET				2
+#define RXCSUM_BIT_OFFSET				2
 
 struct sk_buff_cq_entry {
 	struct sk_buff *skb;
@@ -98,35 +105,40 @@ static inline int sk_buff_cq_tail_nsegments(struct sk_buff_cq *cq)
 }
 
 struct icenet_device {
+	int cores;
 	struct device *dev;
 	void __iomem *iomem;
 	struct napi_struct napi;
 	struct sk_buff_cq send_cq;
-	struct sk_buff_cq recv_cq;
+	struct sk_buff_cq recv_cq[CONFIG_ICENET_NMAXCORE];
 	spinlock_t tx_lock;
-	spinlock_t rx_lock;
+	spinlock_t rx_lock[CONFIG_ICENET_NMAXCORE];
 	int tx_irq;
-	int rx_irq;
+	int rx_irq[CONFIG_ICENET_NMAXCORE];
 };
 
 static inline int send_req_avail(struct icenet_device *nic)
 {
-	return ioread32(nic->iomem + ICENET_COUNTS) & 0xff;
+	return ioread32(nic->iomem + ICENET_SEND_COUNTS) & 0xff;
 }
 
-static inline int recv_req_avail(struct icenet_device *nic)
+static inline int recv_req_avail(struct icenet_device *nic, int core)
 {
-	return (ioread32(nic->iomem + ICENET_COUNTS) >> 8) & 0xff;
+	return (ioread32(nic->iomem + ICENET_RECV_COUNTS_BASE + core * RECV_COUNT_OFFSET)) & 0xff;
 }
 
 static inline int send_comp_avail(struct icenet_device *nic)
 {
-	return (ioread32(nic->iomem + ICENET_COUNTS) >> 16) & 0xff;
+	return (ioread32(nic->iomem + ICENET_SEND_COUNTS) >> 16) & 0xff;
 }
 
-static inline int recv_comp_avail(struct icenet_device *nic)
+static inline int recv_comp_avail(struct icenet_device *nic, int core)
 {
-	return (ioread32(nic->iomem + ICENET_COUNTS) >> 24) & 0xff;
+	return (ioread32(nic->iomem + ICENET_RECV_COUNTS_BASE + core * RECV_COUNT_OFFSET) >> 8) & 0xff;
+}
+
+static inline int rxcsum(struct icenet_device *nic, int core) {
+	return (ioread32(nic->iomem + ICENET_RXCSUM_RES_BASE) >> (RXCSUM_BIT_OFFSET * core)) & 0x7;
 }
 
 static inline void set_intmask(struct icenet_device *nic, uint32_t mask)
@@ -198,15 +210,15 @@ static inline void post_send(
 }
 
 static inline void post_recv(
-		struct icenet_device *nic, struct sk_buff *skb)
+		struct icenet_device *nic, struct sk_buff *skb, int core)
 {
 	int align = DMA_PTR_ALIGN(skb->data) - skb->data;
 	uintptr_t addr;
 
 	skb_reserve(skb, align);
 	addr = virt_to_phys(skb->data);
-
-	iowrite64(addr, nic->iomem + ICENET_RECV_REQ);
+	// TODO(qxh): can we access the address IOMMU doesn't expose directly?
+	iowrite64(addr, (nic->iomem + ICENET_RECV_REQ_BASE + core * RECV_REQ_OFFSET));
 	sk_buff_cq_push(&nic->recv_cq, skb);
 }
 
@@ -242,25 +254,25 @@ static void complete_send(struct net_device *ndev)
 	}
 }
 
-static int complete_recv(struct net_device *ndev, int budget)
+static int complete_recv(struct net_device *ndev, int budget, int core)
 {
 	struct icenet_device *nic = netdev_priv(ndev);
 	struct sk_buff *skb;
 	int len, n, i, csum_res;
 
-	n = recv_comp_avail(nic);
+	n = recv_comp_avail(nic, core);
 	if (budget < n) {
 		n = budget;
 	}
 
 	for (i = 0; i < n; i++) {
-		len = ioread16(nic->iomem + ICENET_RECV_COMP);
+		len = ioread16(nic->iomem + ICENET_RECV_COMP_BASE + core * RECV_COMP_OFFSET);
 		skb = sk_buff_cq_pop(&nic->recv_cq);
 		skb_put(skb, len);
 		skb_pull(skb, NET_IP_ALIGN);
 
 #ifdef CONFIG_ICENET_CHECKSUM
-		csum_res = ioread8(nic->iomem + ICENET_RXCSUM_RES);
+		csum_res = rxcsum(nic, core);
 		if (csum_res == 3)
 			skb->ip_summed = CHECKSUM_UNNECESSARY;
 		else if (csum_res == 1)
@@ -282,14 +294,16 @@ static int complete_recv(struct net_device *ndev, int budget)
 static void alloc_recv(struct net_device *ndev)
 {
 	struct icenet_device *nic = netdev_priv(ndev);
-	int hw_recv_cnt = recv_req_avail(nic);
+	int hw_recv_cnt = 0;
+	for (int core = 0; core < nic->cores; core ++)
+		hw_recv_cnt += recv_req_avail(nic, core);
 	int sw_recv_cnt = SK_BUFF_CQ_SPACE(nic->recv_cq);
 	int recv_cnt = (hw_recv_cnt < sw_recv_cnt) ? hw_recv_cnt : sw_recv_cnt;
 
 	for ( ; recv_cnt > 0; recv_cnt--) {
 		struct sk_buff *skb;
 		skb = netdev_alloc_skb(ndev, MAX_FRAME_SIZE);
-		post_recv(nic, skb);
+		post_recv(nic, skb, recv_cnt % nic->cores);
 	}
 }
 
@@ -323,13 +337,14 @@ static irqreturn_t icenet_rx_isr(int irq, void *data)
 {
 	struct net_device *ndev = data;
 	struct icenet_device *nic = netdev_priv(ndev);
+	int core = smp_processor_id % nic->cores;
 
 	if (irq != nic->rx_irq)
 		return IRQ_NONE;
 
-	spin_lock(&nic->rx_lock);
-	clear_intmask(nic, ICENET_INTMASK_RX);
-	spin_unlock(&nic->rx_lock);
+	spin_lock(nic->rx_lock[core]);
+	clear_intmask(nic, ICENET_INTMASK_RX(core));
+	spin_unlock(nic->rx_lock[core]);
 
 	icenet_schedule(nic);
 
@@ -342,6 +357,7 @@ static int icenet_poll(struct napi_struct *napi, int budget)
 	struct net_device *ndev;
 	int work_done;
 	unsigned long flags;
+	int core = smp_processor_id() % nic->cores;
 
 	nic = container_of(napi, struct icenet_device, napi);
 	ndev = dev_get_drvdata(nic->dev);
@@ -350,12 +366,12 @@ static int icenet_poll(struct napi_struct *napi, int budget)
 	complete_send(ndev);
 	spin_unlock_irqrestore(&nic->tx_lock, flags);
 
-	work_done = complete_recv(ndev, budget);
+	work_done = complete_recv(ndev, budget, core);
 	alloc_recv(ndev);
 
 	if (work_done < budget) {
 		napi_complete_done(napi, work_done);
-		set_intmask(nic, ICENET_INTMASK_RX);
+		set_intmask(nic, ICENET_INTMASK_RX(core));
 	}
 
 	return work_done;
@@ -400,13 +416,20 @@ static int icenet_parse_irq(struct net_device *ndev)
 		return err;
 	}
 
-	nic->rx_irq = irq_of_parse_and_map(node, 1);
-	err = devm_request_irq(dev, nic->rx_irq, icenet_rx_isr,
-			IRQF_SHARED | IRQF_NO_THREAD,
-			ICENET_NAME, ndev);
-	if (err) {
-		dev_err(dev, "could not obtain RX irq %d\n", nic->rx_irq);
-		return err;
+	for (int i = 0; i < nic->cores; i ++) {
+		nic->rx_irq[i] = irq_of_parse_and_map(node, i + 1);
+		err = devm_request_irq(dev, nic->rx_irq[i], icenet_rx_isr,
+				IRQF_SHARED | IRQF_NO_THREAD,
+				ICENET_NAME, ndev);
+		if (err) {
+			dev_err(dev, "could not obtain RX irq %d\n", nic->rx_irq[i]);
+			return err;
+		}
+		// TODO(qxh): suvey that may the binded irq be moved to another core?
+		err = irq_set_affinity_hint(nic->rx_irq[i], get_cpu_mask(i));
+		if (err) {
+			dev_err(dev, "could not set affinity of irq %d to cpu %d\n", nic->rx_irq[i], i);
+		}
 	}
 
 	return 0;
@@ -428,9 +451,11 @@ static int icenet_open(struct net_device *ndev)
 
 	netif_start_queue(ndev);
 
-	spin_lock_irqsave(&nic->rx_lock, flags);
-	set_intmask(nic, ICENET_INTMASK_RX);
-	spin_unlock_irqrestore(&nic->rx_lock, flags);
+	for (int i = 0; i < nic->cores; i ++) {
+		spin_lock_irqsave(nic->rx_lock[i], flags);
+		set_intmask(nic, ICENET_INTMASK_RX(i));
+		spin_unlock_irqrestore(nic->rx_lock[i], flags);
+	}
 
 	printk(KERN_DEBUG "IceNet: opened device\n");
 
@@ -442,8 +467,10 @@ static int icenet_stop(struct net_device *ndev)
 	struct icenet_device *nic = netdev_priv(ndev);
 
 	napi_disable(&nic->napi);
+	clear_intmask(nic, ICENET_INTMASK_TX);
 
-	clear_intmask(nic, ICENET_INTMASK_BOTH);
+	for (int core = 0; core < nic->cores; core ++)
+		clear_intmask(nic, ICENET_INTMASK_RX(core));
 	netif_stop_queue(ndev);
 
 	printk(KERN_DEBUG "IceNet: stopped device\n");
@@ -521,6 +548,7 @@ static int icenet_probe(struct platform_device *pdev)
 	dev_set_drvdata(dev, ndev);
 	nic = netdev_priv(ndev);
 	nic->dev = dev;
+	nic->cores = num_online_cpus();
 
 	netif_napi_add(ndev, &nic->napi, icenet_poll);
 
@@ -538,9 +566,11 @@ static int icenet_probe(struct platform_device *pdev)
 	ndev->max_mtu = CONFIG_ICENET_MTU;
 
 	spin_lock_init(&nic->tx_lock);
-	spin_lock_init(&nic->rx_lock);
+	for (int i = 0; i < nic->cores; i ++)
+		spin_lock_init(&nic->rx_lock[i]);
 	sk_buff_cq_init(&nic->send_cq);
-	sk_buff_cq_init(&nic->recv_cq);
+	for (int i = 0; i < nic->cores; i ++)
+		sk_buff_cq_init(&nic->recv_cq[i]);
 	if ((ret = icenet_parse_addr(ndev)) < 0)
 		return ret;
 
