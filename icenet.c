@@ -564,7 +564,7 @@ static int icenet_probe(struct platform_device *pdev)
 	return 0;
 }
 
-static void icenet_remove(struct platform_device *pdev)
+static int icenet_remove(struct platform_device *pdev)
 {
     struct net_device *ndev;
     struct icenet_device *nic;
@@ -573,6 +573,7 @@ static void icenet_remove(struct platform_device *pdev)
     nic = netdev_priv(ndev);
     netif_napi_del(&nic->napi);
     unregister_netdev(ndev);
+	return 0;
 }
 
 static struct of_device_id icenet_of_match[] = {
