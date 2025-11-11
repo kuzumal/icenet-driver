@@ -29,15 +29,16 @@
 
 #define ICENET_NAME "icenet"
 #define ICENET_SEND_REQ 0
-#define ICENET_RECV_REQ 8
-#define ICENET_SEND_COMP 16
-#define ICENET_RECV_COMP 18
-#define ICENET_COUNTS 20
-#define ICENET_MACADDR 24
-#define ICENET_INTMASK 32
-#define ICENET_TXCSUM_REQ 40
-#define ICENET_RXCSUM_RES 48
-#define ICENET_CSUM_ENABLE 49
+#define ICENET_RECV_REQ 0x30
+#define ICENET_SEND_COMP 0x08
+#define ICENET_RECV_COMP 0xB0
+#define ICENET_SEND_COUNTS 0x10
+#define ICENET_RECV_COUNTS 0xD0
+#define ICENET_MACADDR 0x18
+#define ICENET_INTMASK 0xF0
+#define ICENET_TXCSUM_REQ 0x20
+#define ICENET_RXCSUM_RES 0xF4
+#define ICENET_CSUM_ENABLE 0x28
 
 #define ICENET_INTMASK_TX 1
 #define ICENET_INTMASK_RX 2
@@ -111,22 +112,22 @@ struct icenet_device {
 
 static inline int send_req_avail(struct icenet_device *nic)
 {
-	return ioread32(nic->iomem + ICENET_COUNTS) & 0xff;
+	return ioread32(nic->iomem + ICENET_SEND_COUNTS) & 0xff;
 }
 
 static inline int recv_req_avail(struct icenet_device *nic)
 {
-	return (ioread32(nic->iomem + ICENET_COUNTS) >> 8) & 0xff;
+	return (ioread32(nic->iomem + ICENET_RECV_COUNTS)) & 0xff;
 }
 
 static inline int send_comp_avail(struct icenet_device *nic)
 {
-	return (ioread32(nic->iomem + ICENET_COUNTS) >> 16) & 0xff;
+	return (ioread32(nic->iomem + ICENET_SEND_COUNTS) >> 8) & 0xff;
 }
 
 static inline int recv_comp_avail(struct icenet_device *nic)
 {
-	return (ioread32(nic->iomem + ICENET_COUNTS) >> 24) & 0xff;
+	return (ioread32(nic->iomem + ICENET_RECV_COUNTS) >> 8) & 0xff;
 }
 
 static inline void set_intmask(struct icenet_device *nic, uint32_t mask)
