@@ -195,7 +195,7 @@ static inline void post_send(
 
 	sk_buff_cq_push(&nic->send_cq, skb);
 
-//	printk(KERN_DEBUG "IceNet: tx addr=%lx len=%llu\n", addr, len);
+	printk(KERN_DEBUG "IceNet: tx addr=%lx len=%llu\n", addr, len);
 }
 
 static inline void post_recv(
@@ -273,8 +273,8 @@ static int complete_recv(struct net_device *ndev, int budget)
 		ndev->stats.rx_bytes += len;
 		netif_receive_skb(skb);
 
-//		printk(KERN_DEBUG "IceNet: rx addr=%p, len=%d\n",
-//				skb->data, len);
+		printk(KERN_DEBUG "IceNet: rx addr=%p, len=%d\n",
+				skb->data, len);
 	}
 
 	return n;
@@ -324,15 +324,20 @@ static irqreturn_t icenet_rx_isr(int irq, void *data)
 {
 	struct net_device *ndev = data;
 	struct icenet_device *nic = netdev_priv(ndev);
+	printk(KERN_ERR "IceNet: receive rx isr: %d it'is %d\n", irq, nic->rx_irq);
 
-	if (irq != nic->rx_irq)
+	if (irq != nic->rx_irq) {
+		// printk(KERN_ERR "IceNet: receive rx isr\n");
 		return IRQ_NONE;
+	}
 
 	spin_lock(&nic->rx_lock);
 	clear_intmask(nic, ICENET_INTMASK_RX);
 	spin_unlock(&nic->rx_lock);
 
+	printk(KERN_ERR "IceNet: Into schedule\n");
 	icenet_schedule(nic);
+	printk(KERN_ERR "IceNet: Out of schedule\n");
 
 	return IRQ_HANDLED;
 }
