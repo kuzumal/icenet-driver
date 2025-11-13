@@ -24,7 +24,7 @@
 /* Can't add new CONFIG parameters in an external module, so define them here */
 #define CONFIG_ICENET_MTU 1500
 #define CONFIG_ICENET_RING_SIZE 64
-#define CONFIG_ICENET_CHECKSUM
+// #define CONFIG_ICENET_CHECKSUM
 #define CONFIG_ICENET_TX_THRESHOLD 16
 
 #define ICENET_NAME "icenet"
@@ -201,6 +201,7 @@ static inline void post_send(
 static inline void post_recv(
 		struct icenet_device *nic, struct sk_buff *skb)
 {
+	printk(KERN_ERR "IceNet: Into post_recv\n");
 	int align = DMA_PTR_ALIGN(skb->data) - skb->data;
 	uintptr_t addr;
 
@@ -209,6 +210,7 @@ static inline void post_recv(
 
 	iowrite64(addr, nic->iomem + ICENET_RECV_REQ);
 	sk_buff_cq_push(&nic->recv_cq, skb);
+	printk(KERN_ERR "IceNet: Out of post_recv\n");
 }
 
 static inline int send_space(struct icenet_device *nic, int nfrags)
@@ -245,23 +247,30 @@ static void complete_send(struct net_device *ndev)
 
 static int complete_recv(struct net_device *ndev, int budget)
 {
+	printk(KERN_ERR "IceNet: Into complete_recv\n");
 	struct icenet_device *nic = netdev_priv(ndev);
 	struct sk_buff *skb;
 	int len, n, i, csum_res;
 
+	printk(KERN_ERR "IceNet: Into recv_comp_avail\n");
 	n = recv_comp_avail(nic);
+	printk(KERN_ERR "IceNet: recv_comp_avail: %d, budget: %d\n", n, budget);
 	if (budget < n) {
 		n = budget;
 	}
 
 	for (i = 0; i < n; i++) {
+		printk(KERN_ERR "IceNet: Into read comps\n");
 		len = ioread16(nic->iomem + ICENET_RECV_COMP);
+		printk(KERN_ERR "IceNet: read comps: %d\n", len);
 		skb = sk_buff_cq_pop(&nic->recv_cq);
 		skb_put(skb, len);
 		skb_pull(skb, NET_IP_ALIGN);
 
 #ifdef CONFIG_ICENET_CHECKSUM
+		printk(KERN_ERR "IceNet: Into reading rsum\n");
 		csum_res = ioread8(nic->iomem + ICENET_RXCSUM_RES);
+		printk(KERN_ERR "IceNet: Out of reading rsum\n");
 		if (csum_res == 3)
 			skb->ip_summed = CHECKSUM_UNNECESSARY;
 		else if (csum_res == 1)
@@ -277,11 +286,13 @@ static int complete_recv(struct net_device *ndev, int budget)
 				skb->data, len);
 	}
 
+	printk(KERN_ERR "IceNet: Out of complete_recv\n");
 	return n;
 }
 
 static void alloc_recv(struct net_device *ndev)
 {
+	printk(KERN_ERR "IceNet: Into alloc_recv\n");
 	struct icenet_device *nic = netdev_priv(ndev);
 	int hw_recv_cnt = recv_req_avail(nic);
 	int sw_recv_cnt = SK_BUFF_CQ_SPACE(nic->recv_cq);
@@ -292,6 +303,7 @@ static void alloc_recv(struct net_device *ndev)
 		skb = netdev_alloc_skb(ndev, MAX_FRAME_SIZE);
 		post_recv(nic, skb);
 	}
+	printk(KERN_ERR "IceNet: Out of alloc_recv\n");
 }
 
 static inline void icenet_schedule(struct icenet_device *nic)
@@ -344,6 +356,7 @@ static irqreturn_t icenet_rx_isr(int irq, void *data)
 
 static int icenet_poll(struct napi_struct *napi, int budget)
 {
+	printk(KERN_ERR "IceNet: Into icenet_poll\n");
 	struct icenet_device *nic;
 	struct net_device *ndev;
 	int work_done;
@@ -364,6 +377,7 @@ static int icenet_poll(struct napi_struct *napi, int budget)
 		set_intmask(nic, ICENET_INTMASK_RX);
 	}
 
+	printk(KERN_ERR "IceNet: Out of icenet_poll\n");
 	return work_done;
 }
 
@@ -414,12 +428,21 @@ static int icenet_parse_irq(struct net_device *ndev)
 		dev_err(dev, "could not obtain RX irq %d\n", nic->rx_irq);
 		return err;
 	}
+	// int temp = irq_of_parse_and_map(node, 2);
+	// err = devm_request_irq(dev, temp, icenet_rx_isr,
+	// 		IRQF_SHARED | IRQF_NO_THREAD,
+	// 		ICENET_NAME, ndev);
+	// if (err) {
+	// 	dev_err(dev, "could not obtain RX irq %d\n", temp);
+	// 	return err;
+	// }
 
 	return 0;
 }
 
 static int icenet_open(struct net_device *ndev)
 {
+	printk(KERN_ERR "IceNet: Into icenet_open\n");
 	struct icenet_device *nic = netdev_priv(ndev);
 	unsigned long flags;
 
@@ -445,6 +468,7 @@ static int icenet_open(struct net_device *ndev)
 
 static int icenet_stop(struct net_device *ndev)
 {
+	printk(KERN_ERR "IceNet: Into icenet_stop\n");
 	struct icenet_device *nic = netdev_priv(ndev);
 
 	napi_disable(&nic->napi);
@@ -512,6 +536,7 @@ static const struct net_device_ops icenet_ops = {
 
 static int icenet_probe(struct platform_device *pdev)
 {
+	printk(KERN_ERR "IceNet: Into icenet_probe\n");
 	struct device *dev = &pdev->dev;
 	struct net_device *ndev;
 	struct icenet_device *nic;
@@ -572,6 +597,7 @@ static int icenet_probe(struct platform_device *pdev)
 
 static int icenet_remove(struct platform_device *pdev)
 {
+	printk(KERN_ERR "IceNet: Into icenet_remove\n");
     struct net_device *ndev;
     struct icenet_device *nic;
 
