@@ -42,15 +42,16 @@
 #define ICENET_CSUM_ENABLE 0x28
 
 #define ICENET_INTMASK_TX 1
-#define ICENET_INTMASK_RX 2
-#define ICENET_INTMASK_BOTH 3
+#define ICENET_INTMASK_RX(core) (2 << core)
+#define ICENET_INTMASK_BOTH 7
 
 #define ETH_HEADER_BYTES 14
-#define ALIGN_BYTES 8
+#define ALIGN_BYTES 64
 #define ALIGN_MASK 0x7
 #define ALIGN_SHIFT 3
 #define MAX_FRAME_SIZE (CONFIG_ICENET_MTU + ETH_HEADER_BYTES + NET_IP_ALIGN)
 #define DMA_PTR_ALIGN(p) ((typeof(p)) (__ALIGN_KERNEL((uintptr_t) (p), ALIGN_BYTES)))
+#define _ALIGN(addr, size) ((((uint64_t)(void *)addr) + (size) - 1) & (~((size) - 1)))
 #define DMA_LEN_ALIGN(n) (((((n) - 1) >> ALIGN_SHIFT) + 1) << ALIGN_SHIFT)
 #define MACADDR_BYTES 6
 
@@ -107,7 +108,7 @@ struct icenet_device {
 	struct sk_buff_cq send_cq;
 	struct sk_buff_cq recv_cq[CONFIG_ICENET_MAX_NCORES];
 	spinlock_t tx_lock;
-	spinlock_t rx_lock[CONFIG_ICENET_MAX_NCORES];
+	spinlock_t rx_lock;
 	int tx_irq;
 	int rx_irq[CONFIG_ICENET_MAX_NCORES];
 };
@@ -117,9 +118,11 @@ static inline int send_req_avail(struct icenet_device *nic)
 	return ioread32(nic->iomem + ICENET_SEND_COUNTS) & 0xff;
 }
 
-static inline int recv_req_avail(struct icenet_device *nic)
+static inline int recv_req_avail(struct icenet_device *nic, uint32_t core)
 {
-	return (ioread32(nic->iomem + ICENET_RECV_COUNTS)) & 0xff;
+	int res = (ioread32(nic->iomem + ICENET_RECV_COUNTS));
+	if (core == 1) { res = (res >> 16); }
+	return res & 0xff;
 }
 
 static inline int send_comp_avail(struct icenet_device *nic)
@@ -127,9 +130,11 @@ static inline int send_comp_avail(struct icenet_device *nic)
 	return (ioread32(nic->iomem + ICENET_SEND_COUNTS) >> 8) & 0xff;
 }
 
-static inline int recv_comp_avail(struct icenet_device *nic)
+static inline int recv_comp_avail(struct icenet_device *nic, uint32_t core)
 {
-	return (ioread32(nic->iomem + ICENET_RECV_COUNTS) >> 8) & 0xff;
+	int res = (ioread32(nic->iomem + ICENET_RECV_COUNTS)); 
+	if (core == 1) { res = (res >> 16); }
+	return (res >> 8) & 0xff;
 }
 
 static inline void set_intmask(struct icenet_device *nic, uint32_t mask)
@@ -201,17 +206,17 @@ static inline void post_send(
 }
 
 static inline void post_recv(
-		struct icenet_device *nic, struct sk_buff *skb)
+		struct icenet_device *nic, struct sk_buff *skb, uint32_t core)
 {
-	printk(KERN_ERR "IceNet: Into post_recv\n");
 	int align = DMA_PTR_ALIGN(skb->data) - skb->data;
 	uintptr_t addr;
 
 	skb_reserve(skb, align);
 	addr = virt_to_phys(skb->data);
 
-	iowrite64(addr, nic->iomem + ICENET_RECV_REQ);
-	sk_buff_cq_push(&nic->recv_cq, skb);
+	iowrite64(addr, nic->iomem + (ICENET_RECV_REQ + core * 8));
+	sk_buff_cq_push(&(nic->recv_cq[core]), skb);
+	printk(KERN_ERR "IceNet: core #%d post_recv virt addr: %p, phys addr: %p, align: %d\n", core, skb->data, addr, align);
 	printk(KERN_ERR "IceNet: Out of post_recv\n");
 }
 
@@ -247,41 +252,63 @@ static void complete_send(struct net_device *ndev)
 	}
 }
 
-static int complete_recv(struct net_device *ndev, int budget)
+static void print_dump_skb(struct sk_buff *skb, struct net_device *dev, uint32_t core){	
+	int i = 0;
+ 
+	if(!skb || !dev){
+		pr_err("%s: bad param\n", __FUNCTION__);
+		goto out;
+	}
+	
+	netdev_printk(KERN_INFO, dev, "core #%d receive packets(data_len = %d): \n", core, skb->len);
+	for (i = 0; i < skb->len; i += 8) {
+		printk(" %02x%02x %02x%02x %02x%02x %02x%02x\n", 
+			*(skb->data + i)    , *(skb->data + i + 1), *(skb->data + i + 2), *(skb->data + i + 3), 
+			*(skb->data + i + 4), *(skb->data + i + 5), *(skb->data + i + 6), *(skb->data + i + 7));
+	}
+	printk("\n");
+ 
+out:
+	return;
+}
+
+static int complete_recv(struct net_device *ndev, int budget, uint32_t core)
 {
-	printk(KERN_ERR "IceNet: Into complete_recv\n");
+	printk(KERN_INFO "IceNet: core #%d Into complete_recv\n", core);
 	struct icenet_device *nic = netdev_priv(ndev);
 	struct sk_buff *skb;
 	int len, n, i, csum_res;
 
-	printk(KERN_ERR "IceNet: Into recv_comp_avail\n");
-	n = recv_comp_avail(nic);
-	printk(KERN_ERR "IceNet: recv_comp_avail: %d, budget: %d\n", n, budget);
-	if (budget < n) {
-		n = budget;
-	}
+	printk(KERN_INFO "IceNet: Into recv_comp_avail\n");
+	n = recv_comp_avail(nic, core);
+	printk(KERN_INFO "IceNet: recv_comp_avail: %d, budget: %d\n", n, budget);
+	// if (budget < n) {
+	// 	n = budget;
+	// }
 
 	for (i = 0; i < n; i++) {
-		printk(KERN_ERR "IceNet: Into read comps\n");
-		len = ioread16(nic->iomem + ICENET_RECV_COMP);
-		printk(KERN_ERR "IceNet: read comps: %d\n", len);
-		skb = sk_buff_cq_pop(&nic->recv_cq);
+		printk(KERN_INFO "IceNet: Into read comps\n");
+		len = ioread16(nic->iomem + (ICENET_RECV_COMP + core * 2));
+		printk(KERN_INFO "IceNet: read comps: %d\n", len);
+		skb = sk_buff_cq_pop(&(nic->recv_cq[core]));
 		skb_put(skb, len);
 		skb_pull(skb, NET_IP_ALIGN);
 
 #ifdef CONFIG_ICENET_CHECKSUM
-		printk(KERN_ERR "IceNet: Into reading rsum\n");
+		printk(KERN_INFO "IceNet: Into reading rsum\n");
 		csum_res = ioread8(nic->iomem + ICENET_RXCSUM_RES);
-		printk(KERN_ERR "IceNet: Out of reading rsum\n");
+		printk(KERN_INFO "IceNet: Out of reading rsum\n");
 		if (csum_res == 3)
 			skb->ip_summed = CHECKSUM_UNNECESSARY;
 		else if (csum_res == 1)
-			printk(KERN_ERR "IceNet: Checksum offload detected incorrect checksum\n");
+			printk(KERN_INFO "IceNet: Checksum offload detected incorrect checksum\n");
 #endif
 		skb->dev = ndev;
 		skb->protocol = eth_type_trans(skb, ndev);
 		ndev->stats.rx_packets++;
 		ndev->stats.rx_bytes += len;
+
+		print_dump_skb(skb, ndev, core);
 		netif_receive_skb(skb);
 
 		printk(KERN_DEBUG "IceNet: rx addr=%p, len=%d\n",
@@ -296,15 +323,18 @@ static void alloc_recv(struct net_device *ndev)
 {
 	printk(KERN_ERR "IceNet: Into alloc_recv\n");
 	struct icenet_device *nic = netdev_priv(ndev);
-	int hw_recv_cnt = recv_req_avail(nic);
-	int sw_recv_cnt = SK_BUFF_CQ_SPACE(nic->recv_cq);
-	int recv_cnt = (hw_recv_cnt < sw_recv_cnt) ? hw_recv_cnt : sw_recv_cnt;
+	for (int core = 0; core < nic->cores; core ++) {
+		int hw_recv_cnt = recv_req_avail(nic, core);
+		int sw_recv_cnt = SK_BUFF_CQ_SPACE(nic->recv_cq[core]);
+		int recv_cnt = (hw_recv_cnt < sw_recv_cnt) ? hw_recv_cnt : sw_recv_cnt;
 
-	for ( ; recv_cnt > 0; recv_cnt--) {
-		struct sk_buff *skb;
-		skb = netdev_alloc_skb(ndev, MAX_FRAME_SIZE);
-		post_recv(nic, skb);
+		for ( ; recv_cnt > 0; recv_cnt--) {
+			struct sk_buff *skb;
+			skb = netdev_alloc_skb(ndev, MAX_FRAME_SIZE);
+			post_recv(nic, skb, core);
+		}
 	}
+	
 	printk(KERN_ERR "IceNet: Out of alloc_recv\n");
 }
 
@@ -354,13 +384,8 @@ static irqreturn_t icenet_rx_isr(int irq, void *data)
 	}
 	printk(KERN_INFO "IceNet: receive rx isr: %d it'is core #%d\n", irq, core);
 
-	if (irq != nic->rx_irq) {
-		// printk(KERN_ERR "IceNet: receive rx isr\n");
-		return IRQ_NONE;
-	}
-
 	spin_lock(&nic->rx_lock);
-	clear_intmask(nic, ICENET_INTMASK_RX);
+	clear_intmask(nic, ICENET_INTMASK_RX(core));
 	spin_unlock(&nic->rx_lock);
 
 	printk(KERN_ERR "IceNet: Into schedule\n");
@@ -385,13 +410,14 @@ static int icenet_poll(struct napi_struct *napi, int budget)
 	complete_send(ndev);
 	spin_unlock_irqrestore(&nic->tx_lock, flags);
 
-	work_done = complete_recv(ndev, budget);
-	alloc_recv(ndev);
+	for (int core = 0; core < nic->cores; core ++) {
+		work_done = complete_recv(ndev, budget, core);
 
-	if (work_done < budget) {
-		napi_complete_done(napi, work_done);
-		set_intmask(nic, ICENET_INTMASK_RX);
+		set_intmask(nic, ICENET_INTMASK_RX(core));
 	}
+	
+	alloc_recv(ndev);
+	napi_complete_done(napi, work_done);
 
 	printk(KERN_ERR "IceNet: Out of icenet_poll\n");
 	return work_done;
@@ -437,16 +463,15 @@ static int icenet_parse_irq(struct net_device *ndev)
 	}
 
 	for (int core = 0; core < nic->cores; core ++) {
-		nic->rx_irq[i] = irq_of_parse_and_map(node, i + 1);
-		err = devm_request_irq(dev, nic->rx_irq, icenet_rx_isr,
+		nic->rx_irq[core] = irq_of_parse_and_map(node, core + 1);
+		err = devm_request_irq(dev, nic->rx_irq[core], icenet_rx_isr,
 				IRQF_SHARED | IRQF_NO_THREAD,
 				ICENET_NAME, ndev);
 		if (err) {
-			dev_err(dev, "could not obtain RX irq %d\n", nic->rx_irq[i]);
+			dev_err(dev, "could not obtain RX irq %d\n", nic->rx_irq[core]);
 			return err;
 		}
 	}
-
 	// int temp = irq_of_parse_and_map(node, 2);
 	// err = devm_request_irq(dev, temp, icenet_rx_isr,
 	// 		IRQF_SHARED | IRQF_NO_THREAD,
@@ -464,6 +489,7 @@ static int icenet_open(struct net_device *ndev)
 	printk(KERN_ERR "IceNet: Into icenet_open\n");
 	struct icenet_device *nic = netdev_priv(ndev);
 	unsigned long flags;
+	nic->cores = num_online_cpus();
 
 #ifdef CONFIG_ICENET_CHECKSUM
 	iowrite8(1, nic->iomem + ICENET_CSUM_ENABLE);
@@ -477,7 +503,8 @@ static int icenet_open(struct net_device *ndev)
 	netif_start_queue(ndev);
 
 	spin_lock_irqsave(&nic->rx_lock, flags);
-	set_intmask(nic, ICENET_INTMASK_RX);
+	for (int core = 0; core < nic->cores; core ++)
+		set_intmask(nic, ICENET_INTMASK_RX(core));
 	spin_unlock_irqrestore(&nic->rx_lock, flags);
 
 	printk(KERN_DEBUG "IceNet: opened device\n");
@@ -589,12 +616,10 @@ static int icenet_probe(struct platform_device *pdev)
 	ndev->max_mtu = CONFIG_ICENET_MTU;
 
 	spin_lock_init(&nic->tx_lock);
+	spin_lock_init(&nic->rx_lock);
 	sk_buff_cq_init(&nic->send_cq);
-	for (int core = 0; core < nic->cores; core ++) {
-		spin_lock_init(&(nic->rx_lock[core]));
+	for (int core = 0; core < nic->cores; core ++)
 		sk_buff_cq_init(&(nic->recv_cq[core]));
-	}
-
 	if ((ret = icenet_parse_addr(ndev)) < 0)
 		return ret;
 
