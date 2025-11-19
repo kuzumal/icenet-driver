@@ -26,6 +26,7 @@
 #define CONFIG_ICENET_RING_SIZE 64
 // #define CONFIG_ICENET_CHECKSUM
 #define CONFIG_ICENET_TX_THRESHOLD 16
+#define CONFIG_ICENET_MAX_NCORES 16
 
 #define ICENET_NAME "icenet"
 #define ICENET_SEND_REQ 0
@@ -99,15 +100,16 @@ static inline int sk_buff_cq_tail_nsegments(struct sk_buff_cq *cq)
 }
 
 struct icenet_device {
+	uint32_t cores;
 	struct device *dev;
 	void __iomem *iomem;
 	struct napi_struct napi;
 	struct sk_buff_cq send_cq;
-	struct sk_buff_cq recv_cq;
+	struct sk_buff_cq recv_cq[CONFIG_ICENET_MAX_NCORES];
 	spinlock_t tx_lock;
-	spinlock_t rx_lock;
+	spinlock_t rx_lock[CONFIG_ICENET_MAX_NCORES];
 	int tx_irq;
-	int rx_irq;
+	int rx_irq[CONFIG_ICENET_MAX_NCORES];
 };
 
 static inline int send_req_avail(struct icenet_device *nic)
@@ -336,7 +338,21 @@ static irqreturn_t icenet_rx_isr(int irq, void *data)
 {
 	struct net_device *ndev = data;
 	struct icenet_device *nic = netdev_priv(ndev);
-	printk(KERN_ERR "IceNet: receive rx isr: %d it'is %d\n", irq, nic->rx_irq);
+	int core = -1;
+	for (int i = 0; i < nic->cores; i ++) {
+		if (nic->rx_irq[i] == irq) {
+			core = i;
+			break;
+		}
+	}
+	if (core == -1) {
+		printk(KERN_ERR "IceNet: receive rx isr: %d\n", irq);
+		for (int i = 0; i < nic->cores; i ++) {
+			printk(KERN_ERR "IceNet: core #%d rx_irq: %d\n", i, nic->rx_irq[i]);
+		}
+		return IRQ_NONE;
+	}
+	printk(KERN_INFO "IceNet: receive rx isr: %d it'is core #%d\n", irq, core);
 
 	if (irq != nic->rx_irq) {
 		// printk(KERN_ERR "IceNet: receive rx isr\n");
@@ -420,14 +436,17 @@ static int icenet_parse_irq(struct net_device *ndev)
 		return err;
 	}
 
-	nic->rx_irq = irq_of_parse_and_map(node, 1);
-	err = devm_request_irq(dev, nic->rx_irq, icenet_rx_isr,
-			IRQF_SHARED | IRQF_NO_THREAD,
-			ICENET_NAME, ndev);
-	if (err) {
-		dev_err(dev, "could not obtain RX irq %d\n", nic->rx_irq);
-		return err;
+	for (int core = 0; core < nic->cores; core ++) {
+		nic->rx_irq[i] = irq_of_parse_and_map(node, i + 1);
+		err = devm_request_irq(dev, nic->rx_irq, icenet_rx_isr,
+				IRQF_SHARED | IRQF_NO_THREAD,
+				ICENET_NAME, ndev);
+		if (err) {
+			dev_err(dev, "could not obtain RX irq %d\n", nic->rx_irq[i]);
+			return err;
+		}
 	}
+
 	// int temp = irq_of_parse_and_map(node, 2);
 	// err = devm_request_irq(dev, temp, icenet_rx_isr,
 	// 		IRQF_SHARED | IRQF_NO_THREAD,
@@ -552,6 +571,7 @@ static int icenet_probe(struct platform_device *pdev)
 	dev_set_drvdata(dev, ndev);
 	nic = netdev_priv(ndev);
 	nic->dev = dev;
+	nic->cores = num_online_cpus();
 
 	netif_napi_add(ndev, &nic->napi, icenet_poll);
 
@@ -569,9 +589,12 @@ static int icenet_probe(struct platform_device *pdev)
 	ndev->max_mtu = CONFIG_ICENET_MTU;
 
 	spin_lock_init(&nic->tx_lock);
-	spin_lock_init(&nic->rx_lock);
 	sk_buff_cq_init(&nic->send_cq);
-	sk_buff_cq_init(&nic->recv_cq);
+	for (int core = 0; core < nic->cores; core ++) {
+		spin_lock_init(&(nic->rx_lock[core]));
+		sk_buff_cq_init(&(nic->recv_cq[core]));
+	}
+
 	if ((ret = icenet_parse_addr(ndev)) < 0)
 		return ret;
 
