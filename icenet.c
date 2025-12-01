@@ -215,9 +215,10 @@ static inline void post_recv(
 	addr = virt_to_phys(skb->data);
 
 	iowrite64(addr, nic->iomem + (ICENET_RECV_REQ + core * 8));
+	mb();
 	sk_buff_cq_push(&(nic->recv_cq[core]), skb);
-	printk(KERN_ERR "IceNet: core #%d post_recv virt addr: %p, phys addr: %p, align: %d\n", core, skb->data, addr, align);
-	printk(KERN_ERR "IceNet: Out of post_recv\n");
+	printk(KERN_DEBUG "IceNet: core #%d post_recv virt addr: %p, phys addr: %p, align: %d\n", core, skb->data, addr, align);
+	printk(KERN_DEBUG "IceNet: Out of post_recv\n");
 }
 
 static inline int send_space(struct icenet_device *nic, int nfrags)
@@ -315,13 +316,13 @@ static int complete_recv(struct net_device *ndev, int budget, uint32_t core)
 				skb->data, len);
 	}
 
-	printk(KERN_ERR "IceNet: Out of complete_recv\n");
+	printk(KERN_DEBUG "IceNet: Out of complete_recv\n");
 	return n;
 }
 
 static void alloc_recv(struct net_device *ndev)
 {
-	printk(KERN_ERR "IceNet: Into alloc_recv\n");
+	printk(KERN_DEBUG "IceNet: Into alloc_recv\n");
 	struct icenet_device *nic = netdev_priv(ndev);
 	for (int core = 0; core < nic->cores; core ++) {
 		int hw_recv_cnt = recv_req_avail(nic, core);
@@ -335,7 +336,7 @@ static void alloc_recv(struct net_device *ndev)
 		}
 	}
 	
-	printk(KERN_ERR "IceNet: Out of alloc_recv\n");
+	printk(KERN_DEBUG "IceNet: Out of alloc_recv\n");
 }
 
 static inline void icenet_schedule(struct icenet_device *nic)
@@ -376,9 +377,9 @@ static irqreturn_t icenet_rx_isr(int irq, void *data)
 		}
 	}
 	if (core == -1) {
-		printk(KERN_ERR "IceNet: receive rx isr: %d\n", irq);
+		printk(KERN_DEBUG "IceNet: receive rx isr: %d\n", irq);
 		for (int i = 0; i < nic->cores; i ++) {
-			printk(KERN_ERR "IceNet: core #%d rx_irq: %d\n", i, nic->rx_irq[i]);
+			printk(KERN_DEBUG "IceNet: core #%d rx_irq: %d\n", i, nic->rx_irq[i]);
 		}
 		return IRQ_NONE;
 	}
@@ -388,16 +389,16 @@ static irqreturn_t icenet_rx_isr(int irq, void *data)
 	clear_intmask(nic, ICENET_INTMASK_RX(core));
 	spin_unlock(&nic->rx_lock);
 
-	printk(KERN_ERR "IceNet: Into schedule\n");
+	printk(KERN_DEBUG "IceNet: Into schedule\n");
 	icenet_schedule(nic);
-	printk(KERN_ERR "IceNet: Out of schedule\n");
+	printk(KERN_DEBUG "IceNet: Out of schedule\n");
 
 	return IRQ_HANDLED;
 }
 
 static int icenet_poll(struct napi_struct *napi, int budget)
 {
-	printk(KERN_ERR "IceNet: Into icenet_poll\n");
+	printk(KERN_DEBUG "IceNet: Into icenet_poll\n");
 	struct icenet_device *nic;
 	struct net_device *ndev;
 	int work_done;
@@ -419,7 +420,7 @@ static int icenet_poll(struct napi_struct *napi, int budget)
 	alloc_recv(ndev);
 	napi_complete_done(napi, work_done);
 
-	printk(KERN_ERR "IceNet: Out of icenet_poll\n");
+	printk(KERN_DEBUG "IceNet: Out of icenet_poll\n");
 	return work_done;
 }
 
@@ -486,7 +487,7 @@ static int icenet_parse_irq(struct net_device *ndev)
 
 static int icenet_open(struct net_device *ndev)
 {
-	printk(KERN_ERR "IceNet: Into icenet_open\n");
+	printk(KERN_DEBUG "IceNet: Into icenet_open\n");
 	struct icenet_device *nic = netdev_priv(ndev);
 	unsigned long flags;
 	nic->cores = num_online_cpus();
@@ -514,7 +515,7 @@ static int icenet_open(struct net_device *ndev)
 
 static int icenet_stop(struct net_device *ndev)
 {
-	printk(KERN_ERR "IceNet: Into icenet_stop\n");
+	printk(KERN_DEBUG "IceNet: Into icenet_stop\n");
 	struct icenet_device *nic = netdev_priv(ndev);
 
 	napi_disable(&nic->napi);
@@ -582,7 +583,7 @@ static const struct net_device_ops icenet_ops = {
 
 static int icenet_probe(struct platform_device *pdev)
 {
-	printk(KERN_ERR "IceNet: Into icenet_probe\n");
+	printk(KERN_DEBUG "IceNet: Into icenet_probe\n");
 	struct device *dev = &pdev->dev;
 	struct net_device *ndev;
 	struct icenet_device *nic;
@@ -645,7 +646,7 @@ static int icenet_probe(struct platform_device *pdev)
 
 static int icenet_remove(struct platform_device *pdev)
 {
-	printk(KERN_ERR "IceNet: Into icenet_remove\n");
+	printk(KERN_DEBUG "IceNet: Into icenet_remove\n");
     struct net_device *ndev;
     struct icenet_device *nic;
 
